@@ -72,6 +72,26 @@ class Services(unittest.TestCase):
             json=body,
         )
 
+    def test_browser_session(self):
+        ticket = self.get("/ticket", {}).json()
+        first = self.client.post(self.base + "/session", json=ticket)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(
+            self.client.post(self.base + "/session", json=ticket).status_code, 403
+        )
+        session = first.json()["session"]
+        self.assertEqual(
+            self.get("/status", Authorization="Session " + session).status_code, 200
+        )
+        with connect(
+            self.base.replace("http:", "ws:") + "/events",
+            subprotocols=["tunnelpilot", session],
+            proxy=None,
+        ) as ws:
+            self.assertEqual(
+                json.loads(ws.recv(timeout=2))["events"][0]["kind"], "core_started"
+            )
+
     def test_access(self):
         self.assertEqual(self.get("/status", Authorization="").status_code, 403)
         self.assertEqual(

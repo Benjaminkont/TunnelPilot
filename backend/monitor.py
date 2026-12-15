@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import runpy
 import sqlite3
 import time
 
@@ -46,6 +47,44 @@ async def collect(root, db, sampler):
         if now >= next_sample:
             next_sample = now + 3
             status = await call(root, "status")
+            if sampler.profile.get("capture") and status[
+                "entry"
+            ] == sampler.profile.get("handoff"):
+                try:
+                    if not sampler.legacy:
+                        mod = runpy.run_path(sampler.profile["capture"])
+                        sampler.legacy = (
+                            mod,
+                            mod["CCEvents"](mod["CC_DB"]),
+                            mod["LocalConfig"](),
+                        )
+                    mod, cc, config = sampler.legacy
+                    for event in await asyncio.to_thread(cc.poll):
+                        with db:
+                            db.execute(
+                                "INSERT OR IGNORE INTO events VALUES(?,?,?)",
+                                (
+                                    "capture",
+                                    time.time_ns(),
+                                    json.dumps(
+                                        {
+                                            "kind": "cc_switch_502",
+                                            "at": time.time(),
+                                            "reason": ",".join(event["errors"]),
+                                        }
+                                    ),
+                                ),
+                            )
+                    if now >= sampler.next_config:
+                        sampler.next_config = now + 60
+                        sampler.probes["config_ok"] = (
+                            await asyncio.to_thread(config.check)
+                        ).get("ok")
+                        sampler.probes["selected"] = (
+                            await asyncio.to_thread(mod["active_clash"])
+                        ).get("relay_selected")
+                except (OSError, RuntimeError, ValueError, KeyError):
+                    sampler.probes["config_ok"] = None
             if status["mode"] == "managed":
                 if (
                     sampler.entry != status["entry"]
@@ -59,13 +98,14 @@ async def collect(root, db, sampler):
                 record(db, now, sampler.sample(status, now))
             if now >= sampler.next_trim:
                 compact(db, now)
-                sampler.next_trim = now + 600
+                sampler.next_trim = now + 300
         await call(root, "heartbeat")
         await asyncio.sleep(0 if len(batch["events"]) == 64 else 0.4)
 
 
 async def run(root):
     sampler = Sampler(root)
+    sampler.next_config = 0
     sampler.worker = None
     sampler.entry = None
     while True:

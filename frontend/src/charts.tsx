@@ -66,7 +66,7 @@ export function Plot({ title, unit, keys, data, windowSize, end, events }) {
     const gap = Math.max(
       10,
       (windowSize / 480) * 2.5,
-      windowSize > 604800 ? 610 : 0,
+      windowSize >= 86400 ? 610 : 0,
     );
     data.forEach((d, i) => {
       if (i && d.at - data[i - 1].at > gap) arr.push({ at: d.at - 1 });

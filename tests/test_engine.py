@@ -180,6 +180,7 @@ class Transaction(unittest.IsolatedAsyncioTestCase):
     async def test_commit_replay_and_failure(self):
         import tempfile
         from pathlib import Path
+
         from backend.core import Core
         from backend.pool import DEFAULT_WEIGHTS
 
@@ -221,3 +222,19 @@ class Transaction(unittest.IsolatedAsyncioTestCase):
             restored = Core(Path(tmp))
             self.assertEqual(restored.config(), core.config())
             self.assertEqual(restored.state["history"][0]["version"], 0)
+
+
+class PartialStartup(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_keeps_ready_paths(self):
+        transport = Transport()
+        transport.reject = "ai"
+        e = Engine(lambda *a, **k: None, transport)
+        self.addAsyncCleanup(e.close)
+        await e.bootstrap(dict(ai=1, general=1, standby=1))
+        self.assertEqual(e.choose("ai").role, "ai")
+        self.assertEqual(len(transport.servers), 2)
+        failed = next(l for l in e.links if not l.port)
+        transport.reject = None
+        await e.rebuild(failed)
+        self.assertEqual(len(transport.servers), 3)
+        self.assertTrue(all(l.state == "healthy" for l in e.links))

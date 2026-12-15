@@ -145,9 +145,14 @@ class Engine(Allocator):
             self.staging.discard(link)
 
     async def prepare(self, roles):
-        results = await aio.gather(
-            *(self.create(p) for p in roles), return_exceptions=True
-        )
+        tasks = [aio.create_task(self.create(p)) for p in roles]
+        try:
+            results = await aio.gather(*tasks, return_exceptions=True)
+        except aio.CancelledError:
+            for task in tasks:
+                if task.done() and not task.cancelled() and task.exception() is None:
+                    await self.transport.close(task.result())
+            raise
         good = [l for l in results if isinstance(l, Link)]
         if len(good) != len(roles):
             await aio.gather(*(self.transport.close(l) for l in good))
@@ -155,14 +160,27 @@ class Engine(Allocator):
         return good
 
     async def bootstrap(self, counts):
-        self.links = await self.prepare(
-            [p for p, n in counts.items() for _ in range(n)]
+        roles = [p for p, n in counts.items() for _ in range(n)]
+        results = await aio.gather(
+            *(self.create(role) for role in roles), return_exceptions=True
         )
+        for role, result in zip(roles, results, strict=True):
+            if isinstance(result, Link):
+                self.links.append(result)
+            else:
+                self.serial += 1
+                missing = Link(f"{role}-{self.serial}", role)
+                missing.failures = 3
+                missing.failed_since = monotonic()
+                missing.created -= 12
+                self.links.append(missing)
+                self.emit("warmup_failed", instance=missing.id, pool=role)
+        self.balance()
         self.schedule(self.loop())
 
     async def probe(self, l, seq, epoch):
         ms = None
-        if not l.proc or l.proc.returncode is None:
+        if l.port and (not l.proc or l.proc.returncode is None):
             ms, _ = await handshake(l.port, 2.8)
         if epoch == self.network_epoch:
             l.sample(seq, ms, monotonic())

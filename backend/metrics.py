@@ -48,19 +48,33 @@ def aggregate(rows):
 
 
 def compact(db, now):
-    # Keep each five-minute bucket until all its raw points have expired.
+    # Roll up each closed bucket once, keeping raw samples for the short views.
     boundary = (now - 7 * DAY) // 300 * 300
+    finished = now // 300 * 300
     with db:
-        batch = {}
+        last = db.execute("SELECT max(at) FROM trend").fetchone()[0]
+        start = last + 300 if last is not None else 0
+        bucket = None
+        rows = []
+
+        def flush():
+            if rows:
+                db.execute(
+                    "INSERT OR REPLACE INTO trend VALUES (?,?)",
+                    (bucket, json.dumps(aggregate(rows))),
+                )
+
         for at, raw in db.execute(
-            "SELECT at,data FROM samples WHERE at<? ORDER BY at", (boundary,)
+            "SELECT at,data FROM samples WHERE at>=? AND at<? ORDER BY at",
+            (start, finished),
         ):
-            batch.setdefault(at // 300 * 300, []).append(json.loads(raw))
-        for at, rows in batch.items():
-            db.execute(
-                "INSERT OR REPLACE INTO trend VALUES (?,?)",
-                (at, json.dumps(aggregate(rows))),
-            )
+            stamp = at // 300 * 300
+            if stamp != bucket:
+                flush()
+                rows = []
+                bucket = stamp
+            rows.append(json.loads(raw))
+        flush()
         db.execute("DELETE FROM samples WHERE at<?", (boundary,))
         db.execute("DELETE FROM trend WHERE at<?", (now - 30 * DAY,))
         db.execute("DELETE FROM incidents WHERE end<?", (now - 90 * DAY,))
@@ -150,6 +164,10 @@ def diagnose(m):
         return "shared", "medium", ["retrans", "failed", "gateway"]
     if failed >= 2:
         return "unknown", "low", issues
+    if m.get("config_ok") is False or m.get("selected") is False:
+        return "configuration", "high", ["config_ok", "selected"]
+    if m.get("chat_status") is not None and m["chat_status"] >= 500:
+        return "target_response", "high", ["chat_status", "control_status"]
     if m.get("chat_status") == 0 and m.get("control"):
         return "target_path", "medium", ["chat_status", "control"]
     if m.get("chat_status") == 0 or m.get("control_status") == 0:
@@ -182,6 +200,7 @@ class Sampler:
     def __init__(self, root):
         self.root = root
         self.previous = {}
+        self.legacy = None
         self.probes = {}
         self.next_site = 0
         self.next_trim = 0
@@ -266,7 +285,7 @@ class Sampler:
         }
 
 
-def read_history(root, seconds, end):
+def read_history(root, seconds, end, instance=None):
     start = end - seconds
     step = max(1, seconds // 480)
     groups = {}
@@ -274,17 +293,62 @@ def read_history(root, seconds, end):
     try:
         with closing(
             sqlite3.connect(
-                (root / "monitor.sqlite").absolute().as_uri() + "?mode=ro", uri=True, timeout=0.25
+                (root / "monitor.sqlite").absolute().as_uri() + "?mode=ro",
+                uri=True,
+                timeout=0.25,
             )
         ) as db:
-            for table in ("trend", "samples"):
+            tables = ["samples"]
+            cutoff = start
+            oldest = db.execute("SELECT min(at) FROM samples").fetchone()[0]
+            if seconds >= 86400 or oldest is None or start < oldest:
+                tables.insert(0, "trend")
+                cutoff = end + 1
+                if seconds >= 86400:
+                    last = db.execute("SELECT max(at) FROM trend").fetchone()[0]
+                    cutoff = max(start, (last + 300 if last is not None else 0))
+                elif oldest is not None:
+                    cutoff = max(start, oldest // 300 * 300)
+            for table in tables:
+                lo, hi = (
+                    (start, min(cutoff - 1, end)) if table == "trend" else (cutoff, end)
+                )
                 for at, data in db.execute(
                     f"SELECT at,data FROM {table} WHERE at BETWEEN ? AND ? ORDER BY at",
-                    (start, end),
+                    (lo, hi),
                 ):
                     row = json.loads(data)
+                    if instance:
+                        matched = next(
+                            (
+                                l
+                                for l in row.get("links", [])
+                                if l["generation"] == instance
+                            ),
+                            None,
+                        )
+                        if not matched:
+                            continue
+                        row = {
+                            "socks": matched.get("ms")
+                            if not matched["failures"]
+                            else None,
+                            "rtt": matched.get("rtt"),
+                            "rx": matched["rates"][0],
+                            "tx": matched["rates"][1],
+                            "flows": matched["connections"],
+                            "retrans": matched.get("retrans"),
+                        }
                     latest = {"at": at, **row}
-                    groups.setdefault(at // step * step, []).append(row)
+                    groups.setdefault(at // step * step, []).append(
+                        {k: row.get(k) for k in FIELDS}
+                    )
+            full = db.execute(
+                "SELECT at,data FROM samples WHERE at BETWEEN ? AND ? ORDER BY at DESC LIMIT 1",
+                (start, end),
+            ).fetchone()
+            if full:
+                latest = {"at": full[0], **json.loads(full[1])}
             incidents = [
                 dict(
                     id=i, start=s, end=e, cause=c, confidence=k, evidence=json.loads(v)
@@ -296,7 +360,8 @@ def read_history(root, seconds, end):
             events = [
                 json.loads(r[0])
                 for r in db.execute(
-                    "SELECT data FROM events ORDER BY rowid DESC LIMIT 250"
+                    "SELECT data FROM events WHERE json_extract(data,'$.at')<=? ORDER BY rowid DESC LIMIT 250",
+                    (end + 1,),
                 )
             ]
         return {

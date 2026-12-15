@@ -34,6 +34,7 @@ import {
   Table,
   Logs,
   errors,
+  events,
 } from "./common";
 import { Plot } from "./charts";
 import { Pools, Rules, Weights, System, Compare } from "./settings";
@@ -64,6 +65,8 @@ const icons = [
   Settings2,
 ];
 const diagnoses = {
+  configuration: "本机路由配置异常",
+  target_response: "目标返回服务错误",
   local: "本地网络波动",
   single: "单条隧道异常",
   shared: "共享传输链路异常",
@@ -80,6 +83,8 @@ const plots: any[] = [
   ["网关丢包", "%", ["loss"]],
 ];
 const evidence = {
+  config_ok: "配置有效",
+  selected: "原代理已选中",
   gateway: "网关延迟",
   socks: "握手耗时",
   failed: "异常实例",
@@ -105,10 +110,28 @@ function App() {
     [history, H] = useState<any[]>([]),
     [query, Q] = useState(""),
     [detail, U] = useState(""),
+    [trace, T] = useState<any[]>([]),
     [incident, I] = useState<any>(),
     [confirm, A] = useState<any>(),
     [versionTick, W] = useState(0),
     [selected, Y] = useState("");
+  useEffect(() => {
+    T([]);
+    if (!detail) return;
+    let stopped = false;
+    const refresh = () =>
+      api("metrics?seconds=900&instance=" + encodeURIComponent(detail))
+        .then((d) => {
+          if (!stopped) T(d.points);
+        })
+        .catch(() => {});
+    refresh();
+    const timer = setInterval(refresh, 4500);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [detail]);
   const config = status && {
     version: status.version,
     pools: status.pools,
@@ -132,7 +155,7 @@ function App() {
         E("");
         if (page === 1) L(await api("flows"));
         if (page === 9) H(await api("history"));
-        if ([0, 6, 7, 8].includes(page)) {
+        if ([0, 3, 6, 7, 8, 9].includes(page)) {
           const m = await api(
             "metrics?seconds=" + seconds + (end ? "&end=" + end : ""),
           );
@@ -141,8 +164,7 @@ function App() {
       } catch (e: any) {
         if (!closed) E(e.message);
       }
-      if (!closed)
-        timer = setTimeout(poll, seconds > 3600 && page === 6 ? 10000 : 2500);
+      if (!closed) timer = setTimeout(poll, seconds > 3600 ? 10000 : 2500);
     }
     poll();
     return () => {
@@ -259,9 +281,9 @@ function App() {
   const standby = links.filter(
     (l) => l.pool === "standby" && l.state === "healthy",
   ).length;
-  const healthy = active + standby;
-  const degraded = links.some((l) =>
-    ["degraded", "down", "rebuilding"].includes(l.state),
+
+  const degraded = links.some(
+    (l) => l.state !== "healthy" && l.state !== "draining",
   );
   const row = links.find((l) => l.generation === detail);
   const filtered = links.filter((l) => !selected || l.pool === selected);
@@ -628,6 +650,35 @@ function App() {
                 ?.retrans ?? "—"}{" "}
               B
             </p>
+            <Plot
+              title="此代实例 · 最近 15 分钟"
+              unit="ms"
+              keys={["socks", "rtt"]}
+              data={trace}
+              windowSize={900}
+              end={0}
+              events={metrics.events.filter(
+                (e) => e.instance === row.id || e.previous === row.id,
+              )}
+            />
+            <Plot
+              title="收发速率"
+              unit="KB/s"
+              keys={["rx", "tx"]}
+              data={trace}
+              windowSize={900}
+              end={0}
+              events={[]}
+            />
+            <p>最近事件</p>
+            {metrics.events
+              .filter((e) => e.instance === row.id || e.previous === row.id)
+              .slice(0, 4)
+              .map((e) => (
+                <p key={e.at}>
+                  {clock(e.at, true)} · {events[e.kind] || e.kind}
+                </p>
+              ))}
             {row.state !== "simulated" && (
               <button
                 onClick={() =>
@@ -675,12 +726,14 @@ function App() {
           <div className="pad">
             <p>
               置信度：
-              {{ low: "低", medium: "中", high: "高" }[incident.confidence]} ·{" "}
-              {clock(incident.start, true)} — {clock(incident.end, true)}
+              {
+                { low: "低", medium: "中", high: "高" }[incident.confidence]
+              } · {clock(incident.start, true)} — {clock(incident.end, true)}
             </p>
             {incident.evidence.keys.map((k) => (
               <p key={k}>
-                {evidence[k] || k}　{incident.evidence.sample[k] ?? "异常"}
+                {evidence[k] || k}　
+                {String(incident.evidence.sample[k] ?? "异常")}
               </p>
             ))}
             <p>同一出口的探测不能独立确认官方服务故障。</p>

@@ -50,6 +50,9 @@ export const speed = (n?: number) =>
       : (n / 1024).toFixed(1) + " KB/s";
 export const ms = (n?: number) => (n == null ? "—" : n + " ms");
 export const events = {
+  handoff: "入口交接完成",
+  cc_switch_502: "Codex 上游 502",
+  warmup_failed: "预热失败",
   core_started: "核心已启动",
   ready: "隧道已就绪",
   takeover: "热备接管",

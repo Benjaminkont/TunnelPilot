@@ -1,12 +1,17 @@
 """Run an isolated Mihomo instance against two local mock routes."""
+
 import asyncio
 import json
-from pathlib import Path
 import socket
 import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
+from backend.engine import Engine
+from backend.pool import Link
+from backend.routing.policy import Rule
 from tests.fixtures.lab import LOCAL, RESERVED, backend, listen, target
 
 HOST = "same.example.test"
@@ -44,7 +49,26 @@ async def client(*args):
             await proc.wait()
 
 
-async def probe(binary, directory, classify, rounds=10):
+@asynccontextmanager
+async def via_engine(ai, general, integrated):
+    if not integrated:
+        yield ai, general
+        return
+    engine = Engine(lambda *args, **kw: None, None)
+    engine.rules = [Rule("process", "curl", "ai")]
+    for role, port in [("ai", ai), ("general", general)]:
+        link = Link(role, role, port)
+        link.sample(1, 10, 1)
+        link.sample(2, 10, 2)
+        engine.links.append(link)
+    try:
+        yield await engine.bind(process="curl"), await engine.bind()
+    finally:
+        engine.links.clear()
+        await engine.close()
+
+
+async def probe(binary, directory, classify, rounds=10, integrated=False):
     control = str(directory / "api.sock")
     observations = []
     after = []
@@ -56,39 +80,65 @@ async def probe(binary, directory, classify, rounds=10):
         await asyncio.wait_for(barrier.wait(), 2)
         start = perf_counter()
         rows = [m for m in await connections(control) if m.get("host") == HOST]
-        observations.append((len(rows), sum(bool(m.get("process") or m.get("processPath"))
-                                            for m in rows), (perf_counter()-start)*1000))
+        observations.append(
+            (
+                len(rows),
+                sum(bool(m.get("process") or m.get("processPath")) for m in rows),
+                (perf_counter() - start) * 1000,
+            )
+        )
         await asyncio.wait_for(barrier.wait(), 2)
 
     async def inspect_after():
         await asyncio.wait_for(barrier.wait(), 2)
         rows = [m for m in await connections(control) if m.get("host") == HOST]
-        after.append([len(rows), sum(bool(m.get("process") or m.get("processPath"))
-                                     for m in rows)])
+        after.append(
+            [
+                len(rows),
+                sum(bool(m.get("process") or m.get("processPath")) for m in rows),
+            ]
+        )
         await asyncio.wait_for(barrier.wait(), 2)
 
-    async with (listen(target) as t, listen(backend(t, "ai", inspect, inspect_after)) as a,
-                listen(backend(t, "general", inspect, inspect_after)) as g):
+    async with (
+        listen(target) as t,
+        listen(backend(t, "ai", inspect, inspect_after)) as a,
+        listen(backend(t, "general", inspect, inspect_after)) as g,
+        via_engine(a, g, integrated) as ingress,
+    ):
         with socket.socket() as sock:
             sock.bind((LOCAL, 0))
             port = sock.getsockname()[1]
             if port in RESERVED:
                 raise RuntimeError("reserved port")
         config = {
-            "port": port, "allow-lan": False, "bind-address": LOCAL,
-            "mode": "rule", "find-process-mode": "always",
-            "external-controller-unix": control, "ipv6": False,
-            "tun": {"enable": False}, "dns": {"enable": False},
-            "proxies": [{"name": name, "type": "socks5", "server": LOCAL, "port": p}
-                        for name, p in [("ai", a), ("general", g)]],
-            "rules": (["PROCESS-NAME,curl,ai"] if classify else []) + ["MATCH,general"]
+            "port": port,
+            "allow-lan": False,
+            "bind-address": LOCAL,
+            "mode": "rule",
+            "find-process-mode": "always",
+            "external-controller-unix": control,
+            "ipv6": False,
+            "tun": {"enable": False},
+            "dns": {"enable": False},
+            "proxies": [
+                {"name": name, "type": "socks5", "server": LOCAL, "port": p}
+                for name, p in [("ai", ingress[0]), ("general", ingress[1])]
+            ],
+            "rules": (["PROCESS-NAME,curl,ai"] if classify else []) + ["MATCH,general"],
         }
         path = directory / "config.yaml"
         path.write_text(json.dumps(config))
         proc = await asyncio.create_subprocess_exec(
-            binary, "-d", str(directory), "-f", str(path), cwd=directory,
+            binary,
+            "-d",
+            str(directory),
+            "-f",
+            str(path),
+            cwd=directory,
             env={"HOME": str(directory), "PATH": "/usr/bin:/bin"},
-            stdout=asyncio.subprocess.DEVNULL)
+            stdout=asyncio.subprocess.DEVNULL,
+        )
         try:
             for _ in range(100):
                 if proc.returncode is not None:
@@ -96,19 +146,35 @@ async def probe(binary, directory, classify, rounds=10):
                 if Path(control).exists():
                     await connections(control)
                     break
-                await asyncio.sleep(.03)
+                await asyncio.sleep(0.03)
             else:
                 raise TimeoutError("controller unavailable")
             results = []
             for _ in range(rounds):
-                results.append(await asyncio.gather(
-                    client("/usr/bin/curl", "-qfsS", "--max-time", "4", "--noproxy", "",
-                           "--proxy", f"http://{LOCAL}:{port}", f"http://{HOST}/"),
-                    client(sys.executable, "-I", "-c", CLIENT, str(port))))
+                results.append(
+                    await asyncio.gather(
+                        client(
+                            "/usr/bin/curl",
+                            "-qfsS",
+                            "--max-time",
+                            "4",
+                            "--noproxy",
+                            "",
+                            "--proxy",
+                            f"http://{LOCAL}:{port}",
+                            f"http://{HOST}/",
+                        ),
+                        client(sys.executable, "-I", "-c", CLIENT, str(port)),
+                    )
+                )
             if len(observations) != rounds * 2 or len(after) != rounds * 2:
                 raise RuntimeError("missing or repeated requests")
-            return {"classification": classify, "curl_python": results,
-                    "before_connect_reply": observations, "after_connect_reply": after}
+            return {
+                "classification": classify,
+                "curl_python": results,
+                "before_connect_reply": observations,
+                "after_connect_reply": after,
+            }
         finally:
             if proc.returncode is None:
                 proc.terminate()
@@ -123,7 +189,9 @@ async def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     for classify in [False, True]:
         with TemporaryDirectory(prefix="tp-", dir="/tmp") as tmp:
-            data = await probe(binary, Path(tmp), classify)
+            data = await probe(
+                binary, Path(tmp), classify, integrated="--integrated" in sys.argv
+            )
             print(json.dumps(data), flush=True)
             expected = ["ai" if classify else "general", "general"]
             if any(pair != expected for pair in data["curl_python"]):

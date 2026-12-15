@@ -78,9 +78,10 @@ def make_app(root, address, token):
     @app.get("/api/v1/metrics")
     def metrics(
         seconds: int = Query(900, ge=60, le=2592000),
+        instance: str | None = Query(None, max_length=64),
         end: int | None = Query(None, ge=0, le=4102444800),
     ):
-        return read_history(root, seconds, end or int(time.time()))
+        return read_history(root, seconds, end or int(time.time()), instance)
 
     @app.get("/api/v1/status")
     async def status():

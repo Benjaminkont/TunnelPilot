@@ -3,21 +3,21 @@
 import asyncio
 import json
 import secrets
-import time
 import signal
-from .engine import Engine, SSH
+import time
 from collections import deque
 
+from .engine import SSH, Engine
 from .routing.policy import decide
 from .runtime import (
-    Apply,
-    Settings,
     Action,
+    Apply,
     Cursor,
     Failure,
     Pools,
     Preview,
     Route,
+    Settings,
     save,
 )
 
@@ -126,6 +126,8 @@ class Core:
             self.active = None
 
     def dispatch(self, op, data):
+        if op == "handoff":
+            raise Failure(400, "async_only")
         if op == "history":
             return self.state["history"]
         if op == "flows":
@@ -280,6 +282,22 @@ class Core:
             }
         raise Failure(400, "unknown_operation")
 
+    async def handoff(self):
+        # Only accessible on the owner-only Unix socket, never the Web API.
+        port = self.profile.get("handoff")
+        if not self.engine or not port or self.entry == port:
+            raise Failure(409, "unavailable")
+        old = self.engine.servers.pop(None)
+        try:
+            await self.engine.bind(port)
+        except OSError as exc:
+            self.engine.servers[None] = old
+            raise Failure(409, "port_busy") from exc
+        old.close()
+        self.entry = port
+        self.emit("handoff", port=port)
+        return {"entry": port}
+
     async def handle(self, reader, writer):
         try:
             async with asyncio.timeout(2):
@@ -287,7 +305,11 @@ class Core:
                     op, data = json.loads(await reader.readline())
                     if not isinstance(data, dict):
                         raise TypeError
-                    reply = {"data": self.dispatch(op, data)}
+                    reply = {
+                        "data": await self.handoff()
+                        if op == "handoff"
+                        else self.dispatch(op, data)
+                    }
                 except Failure as exc:
                     reply = {"error": exc.code, "status": exc.status}
                 except (TypeError, KeyError, ValueError, RecursionError):

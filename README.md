@@ -1,32 +1,50 @@
 # TunnelPilot
 
-macOS 本地隧道池管理与网络诊断项目。开发阶段，当前提供三进程模拟环境与隔离验证工具。不会安装系统服务、修改系统代理或接管现有连接。
+macOS 上的本地隧道池控制台。已有 SSH 传输连接至同一远端 SOCKS 出口时，按业务分配新的 TCP 连接，维持热备，记录网络质量并展示接管过程。
 
-## 本地运行
+- **调度**　AI 与普通池独立评分，按延迟、抖动、失败率、活跃连接和流量选择实例。故障时优先保障无健康容量的池，必要时共享或双向借用。
+- **控制台**　十个页面，支持规则试算、容量预设、独立权重、批量预览、提交、历史版本恢复和实例管理。
+- **诊断**　同步观察物理网关、外层 TCP、SOCKS 握手、站点首字节与调度事件。多条隧道共享出口，不能仅凭同一出口的探测判定官方服务故障。
 
-使用 uv 与 Python 3.12，在仓库根目录执行。
+## 运行隔离版本
+
+需要 Python 3.12、uv 和可运行 Vite 7 的 Node.js。以下命令在仓库根目录执行。没有私有启动配置时服务只模拟调度，既不启动 SSH，也不改系统代理。
 
 ```sh
 uv sync --frozen --python 3.12
-uv run --frozen python -m unittest discover -v
+npm --prefix frontend ci
+npm --prefix frontend run build
+runtime=$(mktemp -d /tmp/tp.XXXXXXXX)
+.venv/bin/python -m backend core --runtime "$runtime" & core_pid=$!
+.venv/bin/python -m backend monitor --runtime "$runtime" & monitor_pid=$!
+.venv/bin/python -m backend api --runtime "$runtime" & api_pid=$!
+.venv/bin/python -m tools.open_console "$runtime"
 ```
 
-实验只使用回环地址和临时端口。模拟后端仅连接测试进程自己创建的目标，不会转发到任意主机。
-
-- [M2 三进程启动、接口与停止方式](docs/m2.md)
-- [工程路线与验收要求](docs/plan.md)
-- [隔离边界与回退](docs/isolation.md)
-
-## M1 · 验证进程识别（可选）
-
-macOS 已安装 Mihomo 时，可指定可信的本地可执行文件运行下列实验。脚本不下载程序、不使用活动配置。它会启动临时实例，并在完成后退出。
+停止本次模拟进程，在同一终端执行以下命令。
 
 ```sh
-python3 -m tools.probe "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo"
+kill "$api_pid" "$monitor_pid" "$core_pid"
 ```
 
-[实验方法、结果与局限](docs/m1.md) · [分流策略](backend/routing/policy.py) · [测试用例](tests/test_policy.py)
+## 验证
 
-本仓库尚未提供生产代理、控制台或安装程序。请勿用测试后端承载真实流量。
+```sh
+uv run --frozen python -W error -m unittest discover -v
+uv run --frozen python -m tools.schedule_trial
+# 可选，需安装 Chrome 并已启动上述服务
+node frontend/smoke.mjs "$runtime"
+# 可选，使用本机已有的 Mihomo 二进制和隔离配置
+uv run --frozen python -m tools.probe "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo" --integrated
+```
 
-[一期双隧道参考实现与回归边界](reference/README.md)
+故障注入只使用回环测试后端。tools.compare 是独立的外网测量工具，需要显式提供两个端口，会产生匿名 HTTPS 与下载流量，常规测试不会启动它。
+
+## 文档
+
+- [工程路线](docs/plan.md) · [隔离与基线](docs/isolation.md)
+- [应用识别实验](docs/m1.md) · [三进程接口说明](docs/m2.md)
+- [部署、日常操作和回退](docs/operations.md) · [验收与性能记录](docs/acceptance.md)
+- [一期双隧道参考实现](reference/README.md)
+
+真实模式依赖已有 SSH、证书校验、远端 SOCKS 服务及本机适配配置。仓库不含这些私有材料。仅支持 SOCKS5 TCP CONNECT。现有 TCP 连接不能无损迁移，故障恢复时间针对新连接。
