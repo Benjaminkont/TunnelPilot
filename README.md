@@ -1,17 +1,19 @@
 # TunnelPilot
 
-macOS 本地隧道池管理与网络诊断项目。开发阶段，当前只包含隔离验证工具。不会安装系统服务、修改系统代理或接管现有连接。
+macOS 本地隧道池管理与网络诊断项目。开发阶段，当前提供三进程模拟环境与隔离验证工具。不会安装系统服务、修改系统代理或接管现有连接。
 
 ## 本地运行
 
-使用 Python 3.11+ 标准库，无需安装依赖。以下命令在仓库根目录执行。
+使用 uv 与 Python 3.12，在仓库根目录执行。
 
 ```sh
-python3 -m unittest discover -v
+uv sync --frozen --python 3.12
+uv run --frozen python -m unittest discover -v
 ```
 
 实验只使用回环地址和临时端口。模拟后端仅连接测试进程自己创建的目标，不会转发到任意主机。
 
+- [M2 三进程启动、接口与停止方式](docs/m2.md)
 - [工程路线与验收要求](docs/plan.md)
 - [隔离边界与回退](docs/isolation.md)
 
