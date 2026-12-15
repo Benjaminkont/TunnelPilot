@@ -14,3 +14,15 @@ python3 -m unittest discover -v
 
 - [工程路线与验收要求](docs/plan.md)
 - [隔离边界与回退](docs/isolation.md)
+
+## M1 · 验证进程识别（可选）
+
+macOS 已安装 Mihomo 时，可指定可信的本地可执行文件运行下列实验。脚本不下载程序、不使用活动配置。它会启动临时实例，并在完成后退出。
+
+```sh
+python3 -m tools.probe "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo"
+```
+
+[实验方法、结果与局限](docs/m1.md) · [分流策略](backend/routing/policy.py) · [测试用例](tests/test_policy.py)
+
+本仓库尚未提供生产代理、控制台或安装程序。请勿用测试后端承载真实流量。

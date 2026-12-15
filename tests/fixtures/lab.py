@@ -73,7 +73,7 @@ async def target(reader, writer):
     await writer.drain()
 
 
-def backend(target_port, label, before_reply=None):
+def backend(target_port, label, before_reply=None, after_reply=None):
     async def handler(reader, writer):
         dest = await request(reader, writer)
         if dest is None:
@@ -88,6 +88,8 @@ def backend(target_port, label, before_reply=None):
                 raise OSError("target mismatch")
             writer.write(OK)
             await reader.readuntil(b"\r\n\r\n")
+            if after_reply:
+                await after_reply()
             writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
                          + str(len(marker)).encode() + b"\r\n\r\n" + marker)
             await writer.drain()
