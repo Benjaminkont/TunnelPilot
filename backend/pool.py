@@ -114,6 +114,9 @@ class Link:
             "ms": self.ms,
             "jitter": self.jitter,
             "failures": self.failures,
+            "failureRate": self.history.count(False) / len(self.history)
+            if self.history
+            else 0.5,
             "connections": len(self.flows),
             "serving": sorted({f["pool"] for f in self.flows.values()}),
             "rx": self.rx,

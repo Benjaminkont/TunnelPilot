@@ -2,10 +2,12 @@ import asyncio
 import secrets
 import socket
 import time
+from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from .metrics import read_history
 from .runtime import Action, Apply, Failure, Preview, Route, call, save
@@ -14,21 +16,60 @@ from .runtime import Action, Apply, Failure, Preview, Route, call, save
 def make_app(root, address, token):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
+    tickets = {}
+    sessions = {}
+
+    def trusted(headers):
+        return headers.get("host") == address and headers.get("origin") in (
+            None,
+            "http://" + address,
+        )
+
     def allowed(headers):
-        origin = headers.get("origin")
+        supplied = headers.get("authorization", "")
+        if secrets.compare_digest(supplied.encode(), ("Bearer " + token).encode()):
+            return True
         return (
-            headers.get("host") == address
-            and (origin is None or origin == "http://" + address)
-            and secrets.compare_digest(
-                headers.get("authorization", "").encode(), ("Bearer " + token).encode()
-            )
+            supplied.startswith("Session ")
+            and sessions.get(supplied[8:], 0) > time.monotonic()
         )
 
     @app.middleware("http")
     async def authorize(request: Request, call_next):
-        if not allowed(request.headers):
+        path = request.url.path
+        if not trusted(request.headers):
             return JSONResponse({"error": "forbidden"}, 403)
-        return await call_next(request)
+        if (
+            path.startswith("/api/")
+            and path != "/api/v1/session"
+            and not allowed(request.headers)
+        ):
+            return JSONResponse({"error": "forbidden"}, 403)
+        response = await call_next(request)
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+        )
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+    @app.post("/api/v1/ticket")
+    async def ticket():
+        key = secrets.token_urlsafe(32)
+        if len(tickets) >= 32:
+            tickets.pop(next(iter(tickets)))
+        tickets[key] = time.monotonic() + 45
+        return {"ticket": key}
+
+    @app.post("/api/v1/session")
+    async def exchange(body: dict[str, str]):
+        if tickets.pop(body.get("ticket", ""), 0) <= time.monotonic():
+            raise Failure(403, "expired")
+        key = secrets.token_urlsafe(32)
+        if len(sessions) >= 32:
+            sessions.pop(next(iter(sessions)))
+        sessions[key] = time.monotonic() + 43200
+        return {"session": key}
 
     @app.exception_handler(Failure)
     async def error(request, exc):
@@ -75,10 +116,18 @@ def make_app(root, address, token):
 
     @app.websocket("/api/v1/events")
     async def events(ws: WebSocket, epoch: str = "", after: int = 0):
-        if not allowed(ws.headers):
+        protocols = ws.headers.get("sec-websocket-protocol", "").split(", ")
+        session = (
+            protocols[1]
+            if len(protocols) == 2 and protocols[0] == "tunnelpilot"
+            else ""
+        )
+        if not trusted(ws.headers) or not (
+            allowed(ws.headers) or sessions.get(session, 0) > time.monotonic()
+        ):
             await ws.close(code=1008)
             return
-        await ws.accept()
+        await ws.accept(subprotocol="tunnelpilot" if session else None)
         try:
             while True:
                 batch = await call(root, "events", epoch=epoch, after=after)
@@ -96,6 +145,9 @@ def make_app(root, address, token):
         except Failure:
             await ws.close(code=1013)
 
+    assets = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+    if (assets / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=assets, html=True))
     return app
 
 
