@@ -11,6 +11,7 @@ from tests.fixtures.lab import LOCAL, OK, backend, connect, target
 class Transport:
     def __init__(self):
         self.servers = {}
+        self.port = 0
         self.stalled = set()
         self.reject = None
 
