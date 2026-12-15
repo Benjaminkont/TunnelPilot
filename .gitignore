@@ -21,3 +21,6 @@ state.json
 core.lock
 monitor.lock
 api.lock
+launch.json
+tls-helper.py
+tcp/

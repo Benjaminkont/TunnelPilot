@@ -55,6 +55,8 @@ class SSH:
         args[self.index] = f"127.0.0.1:{link.port}:127.0.0.1:{self.port}"
         env = os.environ.copy()
         env["TP_GENERATION"] = link.generation
+        if self.config.get("metrics_dir"):
+            env["TP_METRICS"] = self.config["metrics_dir"]
         link.proc = await aio.create_subprocess_exec(
             *args,
             stdin=aio.subprocess.DEVNULL,
@@ -86,6 +88,8 @@ class SSH:
 
     async def close(self, link):
         await stop(link.proc)
+        if self.config.get("metrics_dir"):
+            (Path(self.config["metrics_dir"]) / link.generation).unlink(missing_ok=True)
 
 
 class Engine(Allocator):

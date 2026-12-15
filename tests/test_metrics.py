@@ -1,0 +1,44 @@
+import json
+import sqlite3
+import unittest
+
+from backend.metrics import DAY, compact, diagnose, record, setup
+
+
+class Metrics(unittest.TestCase):
+    def test_causes(self):
+        self.assertIsNone(diagnose({"gateway": None, "loss": 100}))
+        for sample, cause in [
+            ({"failed": 1, "healthy": 2}, "single"),
+            ({"failed": 2, "gateway": 230}, "local"),
+            ({"failed": 2, "gateway": 2, "retrans": 20}, "shared"),
+            ({"failed": 2, "gateway": None}, "unknown"),
+            ({"chat_status": 0, "control": 230}, "target_path"),
+        ]:
+            self.assertEqual(diagnose(sample)[0], cause)
+
+    def test_retention_and_recovery(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        setup(db)
+        db.executescript("CREATE TABLE events(data TEXT);CREATE TABLE gaps(at REAL);")
+        now = 300 * 10000
+        record(db, now, {"failed": 1, "healthy": 2, "retrans": 10})
+        record(db, now + 3, {"failed": 0, "retrans": 7})
+
+        def count(table):
+            return db.execute("SELECT count(*) FROM " + table).fetchone()[0]
+
+        compact(db, now + 7 * DAY)
+        self.assertEqual(count("samples"), 2)
+        compact(db, now + 7 * DAY + 300)
+        self.assertEqual(count("samples"), 0)
+        self.assertEqual(
+            json.loads(db.execute("SELECT data FROM trend").fetchone()[0])["retrans"],
+            17,
+        )
+        compact(db, now + 31 * DAY)
+        self.assertEqual(count("trend"), 0)
+        self.assertEqual(count("incidents"), 1)
+        compact(db, now + 91 * DAY)
+        self.assertEqual(count("incidents"), 0)

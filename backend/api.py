@@ -1,11 +1,13 @@
 import asyncio
 import secrets
 import socket
+import time
 
 import uvicorn
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
+from .metrics import read_history
 from .runtime import Action, Apply, Failure, Preview, Route, call, save
 
 
@@ -31,6 +33,13 @@ def make_app(root, address, token):
     @app.exception_handler(Failure)
     async def error(request, exc):
         return JSONResponse({"error": exc.code}, exc.status)
+
+    @app.get("/api/v1/metrics")
+    def metrics(
+        seconds: int = Query(900, ge=60, le=2592000),
+        end: int | None = Query(None, ge=0, le=4102444800),
+    ):
+        return read_history(root, seconds, end or int(time.time()))
 
     @app.get("/api/v1/status")
     async def status():

@@ -5,10 +5,13 @@ import json
 import sqlite3
 import time
 
+from .metrics import Sampler, compact, record, setup
 from .runtime import Failure, call
 
 
-async def collect(root, db):
+async def collect(root, db, sampler):
+    setup(db)
+    next_sample = 0
     db.executescript("""
     CREATE TABLE IF NOT EXISTS events (
         epoch TEXT, seq INTEGER, data TEXT NOT NULL, PRIMARY KEY(epoch,seq)
@@ -39,16 +42,37 @@ async def collect(root, db):
                     (batch["epoch"], batch["after"]),
                 )
         epoch, after = batch["epoch"], batch["after"]
+        now = int(time.time())
+        if now >= next_sample:
+            next_sample = now + 3
+            status = await call(root, "status")
+            if status["mode"] == "managed":
+                if (
+                    sampler.entry != status["entry"]
+                    or sampler.worker is None
+                    or sampler.worker.done()
+                ):
+                    if sampler.worker:
+                        sampler.worker.cancel()
+                    sampler.entry = status["entry"]
+                    sampler.worker = asyncio.create_task(sampler.probe(sampler.entry))
+                record(db, now, sampler.sample(status, now))
+            if now >= sampler.next_trim:
+                compact(db, now)
+                sampler.next_trim = now + 600
         await call(root, "heartbeat")
         await asyncio.sleep(0 if len(batch["events"]) == 64 else 0.4)
 
 
 async def run(root):
+    sampler = Sampler(root)
+    sampler.worker = None
+    sampler.entry = None
     while True:
         try:
             db = sqlite3.connect(root / "monitor.sqlite", timeout=0.3)
             try:
-                await collect(root, db)
+                await collect(root, db, sampler)
             finally:
                 db.close()
         except (Failure, sqlite3.Error) as exc:
