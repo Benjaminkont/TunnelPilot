@@ -45,7 +45,7 @@ class Link:
             return "draining"
         if self.rebuilding:
             return "rebuilding"
-        if self.failures >= 3 or self.missed >= 5:
+        if self.failures >= 3:
             return "down"
         if not self.confirmed:
             return "warming"

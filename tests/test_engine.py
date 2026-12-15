@@ -24,6 +24,8 @@ class Transport:
                 if link in self.stalled:
                     await r.read()
                     return
+                if getattr(self, "delay", None):
+                    await aio.sleep(self.delay.get(link.id, 0))
                 await backend(self.port, link.id)(r, w)
             except (EOFError, OSError):
                 pass
