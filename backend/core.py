@@ -1,13 +1,25 @@
-"""M2 control-plane simulator. No tunnel creation or production listeners."""
+"""Single configuration writer. Live transport requires a private launch profile."""
 
 import asyncio
 import json
 import secrets
 import time
+import signal
+from .engine import Engine, SSH
 from collections import deque
 
 from .routing.policy import decide
-from .runtime import Apply, Cursor, Failure, Pools, Preview, Route, save
+from .runtime import (
+    Apply,
+    Settings,
+    Action,
+    Cursor,
+    Failure,
+    Pools,
+    Preview,
+    Route,
+    save,
+)
 
 
 class Core:
@@ -23,6 +35,18 @@ class Core:
             }
         )
         Pools.model_validate(self.state["pools"])
+        self.engine = None
+        self.active = None
+        self.root = root
+        self.entry = None
+        self.profile = {}
+        self.state.setdefault("settings", Settings().model_dump())
+        self.state.setdefault("history", [])
+        self.settings = Settings.model_validate(self.state["settings"])
+        for job in self.state["jobs"].values():
+            if job["state"] == "staging":
+                job.update(state="rolled_back", error="restart")
+                save(self.path, self.state)
         self.epoch = secrets.token_hex(12)
         self.slots = self.reconcile({})
         self.sequence = 0
@@ -48,20 +72,125 @@ class Core:
                 }
         return slots
 
+    @property
+    def mode(self):
+        return "managed" if self.engine else "simulation"
+
+    def attach(self, engine):
+        self.engine = engine
+        engine.rules = [r.rule() for r in self.settings.rules if r.enabled]
+        engine.weights = self.settings.weights
+
+    def config(self):
+        return {k: self.state[k] for k in ("version", "pools", "settings")}
+
+    def remember(self, job):
+        jobs = dict(list(self.state["jobs"].items())[-255:])
+        jobs[job["id"]] = job
+        return jobs
+
+    def commit(self, job, spec):
+        updated = {
+            "version": job["version"],
+            "pools": spec.pools.model_dump(),
+            "settings": (spec.settings or self.settings).model_dump(),
+            "history": (self.state["history"] + [self.config()])[-10:],
+            "jobs": self.remember(job),
+        }
+        try:
+            save(self.path, updated)
+        except OSError as exc:
+            raise Failure(503, "state_not_saved") from exc
+        self.state = updated
+        self.settings = Settings.model_validate(updated["settings"])
+        if self.engine:
+            self.attach(self.engine)
+        self.slots = self.reconcile(self.slots)
+        self.pending.pop(job["preview_id"], None)
+        self.emit("configuration_" + job["state"], version=job["version"])
+
+    async def stage(self, job, spec):
+        try:
+            await self.engine.resize(
+                spec.pools.model_dump(),
+                lambda: self.commit({**job, "state": "applied"}, spec),
+            )
+        except Exception as exc:
+            job.update(state="rolled_back", error=getattr(exc, "code", "stage_failed"))
+            self.emit("configuration_rollback", reason=job["error"])
+            try:
+                save(self.path, self.state)
+            except OSError:
+                self.emit("persistence_error")
+        finally:
+            self.active = None
+
     def dispatch(self, op, data):
+        if op == "history":
+            return self.state["history"]
+        if op == "flows":
+            return [
+                dict(f, instance=l.id)
+                for l in (self.engine.links if self.engine else [])
+                for f in l.flows.values()
+            ][:1000]
+        if op == "action":
+            a = Action.model_validate(data)
+            if (
+                not self.engine
+                or not a.confirm
+                or self.active
+                or self.engine.lock.locked()
+            ):
+                raise Failure(409, "unavailable")
+            l = next(
+                (
+                    x
+                    for x in self.engine.links
+                    if x.id == a.id and x.generation == a.generation
+                ),
+                None,
+            )
+            if not l or len(l.flows) != a.count:
+                raise Failure(409, "instance_changed")
+            if a.action == "rebuild" and not l.draining:
+                self.engine.schedule(self.engine.rebuild(l, True))
+            elif a.action == "force" and l.draining:
+                for task in list(l.flows):
+                    task.cancel()
+                self.emit("forced", instance=l.id, count=a.count)
+            else:
+                raise Failure(409, "invalid_action")
+            return {"accepted": True}
         if op == "status":
             return {
-                "mode": "simulation",
+                "mode": self.mode,
                 "version": self.state["version"],
                 "pools": self.state["pools"],
-                "instances": list(self.slots.values()),
+                "instances": [l.info(self.engine.weights) for l in self.engine.links]
+                if self.engine
+                else list(self.slots.values()),
+                "settings": self.state["settings"],
+                "entry": self.entry,
+                "processes": list(self.profile.get("processes", {})),
+                "latest": next(reversed(self.state["jobs"].values()), None),
                 "epoch": self.epoch,
                 "seq": self.sequence,
                 "monitor_recent": time.monotonic() - self.monitor_at < 3,
             }
         if op == "route":
             route = Route.model_validate(data)
-            pool, reason = decide(route.host, route.process)
+            pool, reason = decide(
+                route.host,
+                route.process,
+                [
+                    r.rule()
+                    for r in (
+                        route.rules if route.rules is not None else self.settings.rules
+                    )
+                    if r.enabled
+                ],
+            )
             self.emit("route_simulated", pool=pool, reason=reason)
             return {"pool": pool, "reason": reason}
         if op == "preview":
@@ -79,8 +208,17 @@ class Core:
                 "preview_id": key,
                 "before": before,
                 "after": after,
-                "mode": "simulation",
-                "peak": sum(max(n, after[k]) for k, n in before.items()),
+                "mode": self.mode,
+                "peak": sum(max(n, after[k]) for k, n in before.items())
+                + sum(l.draining for l in (self.engine.links if self.engine else [])),
+                "version": spec.version,
+                "before_settings": self.state["settings"],
+                "after_settings": (spec.settings or self.settings).model_dump(),
+                "connections": sum(
+                    len(l.flows)
+                    for l in (self.engine.links if self.engine else [])
+                    if before[l.role] > after[l.role]
+                ),
             }
         if op == "apply":
             req = Apply.model_validate(data)
@@ -100,21 +238,23 @@ class Core:
                 "version": spec.version + 1,
                 "state": "simulated",
             }
-            jobs = dict(list(self.state["jobs"].items())[-255:])
-            jobs[req.request_id] = job
-            updated = {
-                "version": job["version"],
-                "pools": spec.pools.model_dump(),
-                "jobs": jobs,
-            }
-            try:
-                save(self.path, updated)
-            except OSError as exc:
-                raise Failure(503, "state_not_saved") from exc
-            self.state = updated
-            self.slots = self.reconcile(self.slots)
-            self.pending.pop(req.preview_id)
-            self.emit("configuration_simulated", version=job["version"])
+            if self.active:
+                raise Failure(409, "busy")
+            if self.engine:
+                if sum(spec.pools.model_dump().values()) > self.profile.get(
+                    "limit", 12
+                ):
+                    raise Failure(422, "capacity_limit")
+                job["state"] = "staging"
+                updated = {**self.state, "jobs": self.remember(job)}
+                try:
+                    save(self.path, updated)
+                except OSError as exc:
+                    raise Failure(503, "state_not_saved") from exc
+                self.state = updated
+                self.active = self.engine.schedule(self.stage(job, spec))
+            else:
+                self.commit(job, spec)
             return job
         if op == "job":
             job = self.state["jobs"].get(data["id"])
@@ -162,10 +302,32 @@ class Core:
 
 async def run(root):
     core = Core(root)
+    profile = root / "launch.json"
+    if profile.exists():
+        core.profile = cfg = json.loads(profile.read_text())
+        engine = Engine(core.emit, SSH(cfg))
+        core.attach(engine)
     sock = root / "core.sock"
     if sock.is_socket():
         sock.unlink()
-    async with await asyncio.start_unix_server(
-        core.handle, str(sock), limit=8192
-    ) as server:
-        await server.serve_forever()
+    task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        if core.engine:
+            await engine.bootstrap(core.state["pools"])
+            core.entry = await engine.bind(cfg.get("entry", 0))
+            for process, port in cfg.get("processes", {}).items():
+                await engine.bind(port, process)
+            if cfg.get("network_helper"):
+                engine.schedule(engine.listen_network(cfg["network_helper"]))
+        async with await asyncio.start_unix_server(
+            core.handle, str(sock), limit=262144
+        ) as server:
+            await server.serve_forever()
+    except asyncio.CancelledError:
+        pass
+    finally:
+        if core.engine:
+            await core.engine.close()
+        loop.remove_signal_handler(signal.SIGTERM)

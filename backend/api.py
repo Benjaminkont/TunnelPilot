@@ -6,7 +6,7 @@ import uvicorn
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
-from .runtime import Apply, Failure, Preview, Route, call, save
+from .runtime import Action, Apply, Failure, Preview, Route, call, save
 
 
 def make_app(root, address, token):
@@ -35,6 +35,18 @@ def make_app(root, address, token):
     @app.get("/api/v1/status")
     async def status():
         return await call(root, "status")
+
+    @app.get("/api/v1/flows")
+    async def flows():
+        return await call(root, "flows")
+
+    @app.get("/api/v1/history")
+    async def history():
+        return await call(root, "history")
+
+    @app.post("/api/v1/instances/action")
+    async def action(data: Action):
+        return await call(root, "action", **data.model_dump())
 
     @app.post("/api/v1/routes/preview")
     async def route(data: Route):

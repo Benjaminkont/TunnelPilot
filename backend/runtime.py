@@ -9,7 +9,10 @@ import stat
 from contextlib import contextmanager
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from typing import Literal
+from .routing.policy import Rule
+from .pool import DEFAULT_WEIGHTS
 
 
 class Model(BaseModel):
@@ -22,7 +25,39 @@ class Pools(Model):
     standby: int = Field(ge=1, le=32)
 
 
+class Match(Model):
+    kind: Literal["domain", "suffix", "keyword", "process"]
+    value: str = Field(min_length=1, max_length=253)
+    pool: Literal["ai", "general"]
+    override: bool = False
+    enabled: bool = True
+
+    def rule(self):
+        return Rule(self.kind, self.value, self.pool, self.override)
+
+    @model_validator(mode="after")
+    def check(self):
+        self.rule()
+        if self.value != self.value.strip() or any(ord(x) < 32 for x in self.value):
+            raise ValueError("invalid rule")
+        return self
+
+
+class Settings(Model):
+    rules: list[Match] = Field(default_factory=list, max_length=100)
+    weights: dict[str, list[int]] = Field(default_factory=lambda: DEFAULT_WEIGHTS)
+
+    @model_validator(mode="after")
+    def check(self):
+        if set(self.weights) != {"ai", "general"} or any(
+            len(x) != 5 or sum(x) != 100 or min(x) < 0 for x in self.weights.values()
+        ):
+            raise ValueError("invalid weights")
+        return self
+
+
 class Preview(Model):
+    settings: Settings | None = None
     version: int = Field(ge=0)
     pools: Pools
 
@@ -32,7 +67,16 @@ class Apply(Model):
     request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
 
 
+class Action(Model):
+    id: str
+    generation: str
+    action: Literal["force", "rebuild"]
+    count: int = Field(ge=0)
+    confirm: bool
+
+
 class Route(Model):
+    rules: list[Match] | None = None
     host: str = Field(min_length=1, max_length=253)
     process: str | None = Field(default=None, min_length=1, max_length=128)
 
@@ -85,7 +129,9 @@ def save(path, data):
 async def call(root, op, **args):
     try:
         async with asyncio.timeout(2):
-            reader, writer = await asyncio.open_unix_connection(str(root / "core.sock"))
+            reader, writer = await asyncio.open_unix_connection(
+                str(root / "core.sock"), limit=2**21
+            )
             try:
                 writer.write(json.dumps([op, args]).encode() + b"\n")
                 await writer.drain()

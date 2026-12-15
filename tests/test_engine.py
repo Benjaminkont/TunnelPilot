@@ -171,3 +171,50 @@ class Routing(unittest.IsolatedAsyncioTestCase):
                 "general-"
             )
         )
+
+
+class Transaction(unittest.IsolatedAsyncioTestCase):
+    async def test_commit_replay_and_failure(self):
+        import tempfile
+        from pathlib import Path
+        from backend.core import Core
+        from backend.pool import DEFAULT_WEIGHTS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            core = Core(Path(tmp))
+            transport = Transport()
+            engine = Engine(core.emit, transport)
+            self.addAsyncCleanup(engine.close)
+            await engine.bootstrap(core.state["pools"])
+            core.attach(engine)
+            settings = {
+                "weights": DEFAULT_WEIGHTS,
+                "rules": [{"kind": "domain", "value": "example.test", "pool": "ai"}],
+            }
+            for version in [0, 1]:
+                req = {
+                    "version": version,
+                    "pools": {"ai": version + 2, "general": 1, "standby": 1},
+                    "settings": settings,
+                }
+                draft = core.dispatch("preview", req)
+                if version:
+                    transport.reject = "ai"
+                submit = {
+                    "request_id": f"test{version}",
+                    "preview_id": draft["preview_id"],
+                }
+                self.assertEqual(core.dispatch("apply", submit)["state"], "staging")
+                await core.active
+                self.assertEqual(
+                    core.dispatch("apply", submit)["state"],
+                    "rolled_back" if version else "applied",
+                )
+                self.assertEqual(core.state["version"], 1)
+                self.assertEqual(len(engine.links), 4)
+                self.assertEqual(
+                    core.dispatch("route", {"host": "example.test"})["pool"], "ai"
+                )
+            restored = Core(Path(tmp))
+            self.assertEqual(restored.config(), core.config())
+            self.assertEqual(restored.state["history"][0]["version"], 0)
